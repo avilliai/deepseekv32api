@@ -17,6 +17,7 @@ class CookieManager:
         self._async_lock = asyncio.Lock()
         self._idx_lock = asyncio.Lock()
         self._sync_lock = threading.Lock()
+        self._account_locks: dict[str, asyncio.Lock] = {}
 
         self.active_pool: list[int] = []
         self._pool_lock = asyncio.Lock()
@@ -29,6 +30,7 @@ class CookieManager:
         try:
             data = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
             with self._sync_lock:
+                self.accounts.clear()
                 for i, d in enumerate(data):
                     if not d.get("cookie_str"): continue
                     acc = AccountState(d, i + 1)
@@ -89,25 +91,32 @@ class CookieManager:
 
     async def _replenish_active_pool(self) -> None:
         """检查并确保号池中刚好有 3 个可用账号"""
-        if self._replenishing: return
-        self._replenishing = True
-        try:
-            valid_accs = [a for a in self.accounts if a.is_alive]
-            need = ACTIVE_POOL_SIZE - len(valid_accs)
+        async with self._pool_lock:
+            self._replenishing = True
+            try:
+                with self._sync_lock:
+                    valid_accs = [a for a in self.accounts if a.is_alive]
+                need = ACTIVE_POOL_SIZE - len(valid_accs)
 
-            if need > 0:
-                log.info(f"🔄 当前有效账号仅 {len(valid_accs)} 个，正在并发注册 {need} 个新账号填满号池...")
-                from app.kimik3_client import DeepSeekRegister
-                for _ in range(need):
-                    result = await DeepSeekRegister().run()
-                    if result:
-                        self.add_account(result)
+                if need > 0:
+                    log.info(f"🔄 当前有效账号仅 {len(valid_accs)} 个，正在并发注册 {need} 个新账号填满号池...")
+                    from app.kimik3_client import DeepSeekRegister
 
-            with self._sync_lock:
-                self.active_pool = [a.index for a in self.accounts if a.is_alive][:ACTIVE_POOL_SIZE]
-            self.save()
-        finally:
-            self._replenishing = False
+                    results = await asyncio.gather(
+                        *(DeepSeekRegister().run() for _ in range(need)),
+                        return_exceptions=True,
+                    )
+                    for result in results:
+                        if isinstance(result, Exception):
+                            log.warning(f"注册任务异常: {result}")
+                        elif result:
+                            self.add_account(result)
+
+                with self._sync_lock:
+                    self.active_pool = [a.index for a in self.accounts if a.is_alive][:ACTIVE_POOL_SIZE]
+                self.save()
+            finally:
+                self._replenishing = False
 
     async def keepalive_tick(self) -> None:
         """会话可用性同步验证"""
@@ -137,17 +146,24 @@ class CookieManager:
         await asyncio.gather(*[_probe(a) for a in candidates])
         await self.async_save()
 
-    async def get_next(self) -> AccountState:
+    async def get_next(self, exclude_emails: Optional[set[str]] = None) -> AccountState:
         """轮询获取号池中的 3 个账号之一"""
+        exclude_emails = exclude_emails or set()
         with self._sync_lock:
             pool_set = set(self.active_pool)
-            valid = [a for a in self.accounts if a.index in pool_set and a.is_alive]
+            pool_valid = [a for a in self.accounts if a.index in pool_set and a.is_alive]
+            valid = [a for a in pool_valid if a.email not in exclude_emails]
 
-        if len(valid) < ACTIVE_POOL_SIZE:
+        if len(pool_valid) < ACTIVE_POOL_SIZE:
             await self._replenish_active_pool()
             with self._sync_lock:
-                valid = [a for a in self.accounts if a.index in set(self.active_pool) and a.is_alive]
-            if not valid: raise RuntimeError("号池为空且自动注册失败，请检查网络")
+                pool_set = set(self.active_pool)
+                valid = [
+                    a for a in self.accounts
+                    if a.index in pool_set and a.is_alive and a.email not in exclude_emails
+                ]
+        if not valid:
+            raise RuntimeError("本次请求没有更多可用账号")
 
         async with self._idx_lock:
             acc = valid[self._idx % len(valid)]
@@ -155,40 +171,105 @@ class CookieManager:
 
         return acc
 
-    async def mark_failed_and_get_replacement(self, acc: AccountState, reason: str = "unknown") -> AccountState:
-        """核心处理逻辑：累加失败次数，连续失败 3 次直接废弃并自动重新注册补仓"""
-        async with self._async_lock:
-            acc.fail_count += 1
-            log.warning(
-                f"⚠️ 账号 [{acc.email}] 失败: {reason} | 当前连续失败: {acc.fail_count}/3")
+    async def acquire_next(self, exclude_emails: Optional[set[str]] = None) -> AccountState:
+        """租用一个账号；同一账号同一时刻只处理一个代理请求。"""
+        exclude_emails = exclude_emails or set()
 
-            # 连续失败 >= 3 次直接下架
-            should_destroy = acc.fail_count >= 3
+        while True:
+            with self._sync_lock:
+                pool_set = set(self.active_pool)
+                pool_valid = [a for a in self.accounts if a.index in pool_set and a.is_alive]
 
-            if should_destroy:
-                log.error(f"💥 账号 [{acc.email}] 满足销毁条件(连续失败3次)，正在彻底废弃并重新注册...")
-                acc.healthy = False
-                acc.disabled = True
-
-                # 从账号列表和号池中移除
-                with self._sync_lock:
-                    self.accounts = [a for a in self.accounts if a.email != acc.email]
-                    if acc.index in self.active_pool:
-                        self.active_pool.remove(acc.index)
-                self.save()
-
-                # 重新注册补齐至 3 个
+            if len(pool_valid) < ACTIVE_POOL_SIZE:
                 await self._replenish_active_pool()
-            else:
+                with self._sync_lock:
+                    pool_set = set(self.active_pool)
+                    pool_valid = [a for a in self.accounts if a.index in pool_set and a.is_alive]
+
+            valid = [a for a in pool_valid if a.email not in exclude_emails]
+            if not valid:
+                raise RuntimeError("本次请求没有更多可用账号")
+
+            async with self._idx_lock:
+                selected = None
+                selected_lock = None
+                for offset in range(len(valid)):
+                    candidate = valid[(self._idx + offset) % len(valid)]
+                    lock = self._account_locks.setdefault(candidate.email, asyncio.Lock())
+                    if not lock.locked():
+                        await lock.acquire()
+                        self._idx += offset + 1
+                        return candidate
+
+                selected = valid[self._idx % len(valid)]
+                self._idx += 1
+                selected_lock = self._account_locks.setdefault(selected.email, asyncio.Lock())
+
+            # 所有账号都在忙时等待轮询到的账号，释放后再次确认它仍在号池内。
+            await selected_lock.acquire()
+            with self._sync_lock:
+                still_valid = (
+                    selected in self.accounts
+                    and selected.index in self.active_pool
+                    and selected.is_alive
+                    and selected.email not in exclude_emails
+                )
+            if still_valid:
+                return selected
+            selected_lock.release()
+
+    def release_account(self, acc: AccountState) -> None:
+        lock = self._account_locks.get(acc.email)
+        if lock and lock.locked():
+            lock.release()
+
+    def record_request_failure(self, acc: AccountState, reason: str) -> None:
+        """记录请求级错误。空流、限流等错误不再触发账号销毁。"""
+        with self._sync_lock:
+            current = next((item for item in self.accounts if item.email == acc.email), None)
+            if current is None:
+                return
+            current.fail_count += 1
+            fail_count = current.fail_count
+        log.warning(f"⚠️ 账号 [{acc.email}] 请求失败: {reason} | 连续请求错误: {fail_count}（保留账号）")
+        self.save()
+
+    async def invalidate_account(self, acc: AccountState, reason: str) -> None:
+        """仅在上游明确返回认证失效时移除账号。"""
+        removed = False
+        async with self._async_lock:
+            with self._sync_lock:
+                current = next((item for item in self.accounts if item.email == acc.email), None)
+                if current is not None:
+                    current.healthy = False
+                    current.disabled = True
+                    self.accounts = [item for item in self.accounts if item.email != acc.email]
+                    if current.index in self.active_pool:
+                        self.active_pool.remove(current.index)
+                    removed = True
+            if removed:
+                log.error(f"💥 账号 [{acc.email}] 认证失效({reason})，已移出号池并补仓")
                 self.save()
 
-        # 切到号池中的下一个现有账号重试
-        return await self.get_next()
+        if removed:
+            await self._replenish_active_pool()
+
+    async def mark_failed_and_get_replacement(self, acc: AccountState, reason: str = "unknown") -> AccountState:
+        """兼容旧调用：认证错误移除账号，其余错误只记录。"""
+        if reason == "cookie_expired":
+            await self.invalidate_account(acc, reason)
+        else:
+            self.record_request_failure(acc, reason)
+        return await self.get_next({acc.email})
 
     def record_usage(self, acc: AccountState) -> None:
         """请求成功时调用：清空连续失败计数器"""
-        acc.increment_usage()
-        acc.fail_count = 0  # 成功回复立刻重置连续失败次数
+        with self._sync_lock:
+            current = next((item for item in self.accounts if item.email == acc.email), None)
+            if current is None:
+                return
+            current.increment_usage()
+            current.fail_count = 0  # 成功回复立刻重置连续失败次数
         log.info(f"📈 [{acc.email}] 成功回复")
         self.save()
 

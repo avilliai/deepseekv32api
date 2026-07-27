@@ -1,32 +1,106 @@
-import asyncio
 import json
 import logging
 import random
 import string
 from typing import AsyncIterator, Optional
+
 from curl_cffi.requests import AsyncSession
 
-from app.config import DEEPSEEK_WEB, DEEPSEEK_API, COMMON_HEADERS
+from app.config import COMMON_HEADERS, DEEPSEEK_API
 from app.models import AccountState
 
 log = logging.getLogger("deepseek_proxy.client")
 IMPERSONATE = "chrome110"
 
 
-class EmptyResponseError(RuntimeError): pass
+class UpstreamError(RuntimeError):
+    """上游返回了可识别的异常。"""
+
+    code = "upstream_error"
+    retryable = True
 
 
-class ServerError(RuntimeError): pass
+class EmptyResponseError(UpstreamError):
+    code = "upstream_empty_response"
 
 
-def _random_str(length: int = None,only_number=False) -> str:
+class UpstreamTransientError(UpstreamError):
+    code = "upstream_transient_error"
 
+
+class UpstreamRateLimitError(UpstreamTransientError):
+    code = "upstream_rate_limited"
+
+
+class PromptRejectedError(UpstreamError):
+    code = "upstream_prompt_rejected"
+    retryable = False
+
+
+class AuthenticationError(PermissionError):
+    pass
+
+
+class ServerError(UpstreamError):
+    code = "upstream_server_error"
+    retryable = False
+
+
+def _random_str(length: int = None, only_number: bool = False) -> str:
     if length is None:
         length = random.randint(8, 11)
     if only_number:
         return "".join(random.choices(string.digits, k=length))
-    else:
-        return "".join(random.choices(string.ascii_lowercase + string.digits, k=length))
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=length))
+
+
+def _response_excerpt(response, limit: int = 500) -> str:
+    try:
+        text = response.text or ""
+    except Exception:
+        return ""
+    return " ".join(text.split())[:limit]
+
+
+def _raise_for_http_status(response, operation: str) -> None:
+    status = response.status_code
+    if 200 <= status < 300:
+        return
+
+    excerpt = _response_excerpt(response)
+    detail = f"{operation} HTTP {status}"
+    if excerpt:
+        detail += f": {excerpt}"
+
+    if status in (401, 403):
+        raise AuthenticationError(detail)
+    if status == 429:
+        raise UpstreamRateLimitError(detail)
+    if status >= 500:
+        raise UpstreamTransientError(detail)
+    raise ServerError(detail)
+
+
+def _stream_error_from_event(data: dict) -> UpstreamError:
+    error = data.get("error")
+    if isinstance(error, dict):
+        error = error.get("message") or error.get("code") or json.dumps(error, ensure_ascii=False)
+    message = str(
+        data.get("errorText")
+        or data.get("message")
+        or error
+        or data.get("finishReason")
+        or "upstream stream error"
+    )
+    lowered = message.lower()
+
+    if any(marker in lowered for marker in ("content-filter", "content filter", "moderation", "policy")):
+        return PromptRejectedError(message)
+    if any(marker in lowered for marker in ("unauthorized", "forbidden", "session", "sign in", "login")):
+        return AuthenticationError(message)
+    if any(marker in lowered for marker in ("rate limit", "too many requests", "overloaded", "temporarily")):
+        return UpstreamRateLimitError(message)
+    return UpstreamTransientError(message)
 
 # ── 注册客户端 ────────────────────────────────────────────
 class DeepSeekRegister:
@@ -91,7 +165,14 @@ class DeepSeekRegister:
 
 
 # ── 对话流式 ────────────────────────────────────────────
-async def stream_deepseek_response(text: str, acc: AccountState, model: str) -> AsyncIterator[str]:
+async def stream_deepseek_response(
+    text: str,
+    acc: AccountState,
+    model: str,
+    *,
+    reasoning: bool = False,
+    web_search: bool = False,
+) -> AsyncIterator[str]:
     """向 DeepSeek 发起对话请求"""
     async with AsyncSession(impersonate=IMPERSONATE, timeout=120) as session:
         session.cookies.update(acc.cookies_dict())
@@ -104,8 +185,8 @@ async def stream_deepseek_response(text: str, acc: AccountState, model: str) -> 
             },
             "body": {
                 "model": model,
-                "webSearch": False,
-                "reasoning": True
+                "webSearch": web_search,
+                "reasoning": reasoning,
             }
         }
 
@@ -114,17 +195,21 @@ async def stream_deepseek_response(text: str, acc: AccountState, model: str) -> 
             headers={**COMMON_HEADERS, "content-type": "text/plain;charset=UTF-8"},
             json=chat_payload
         )
+        _raise_for_http_status(chat_resp, "create chat")
 
-        if chat_resp.status_code in (401, 403):
-            raise PermissionError(f"cookie_expired:{acc.email}")
-
-        chat_data = chat_resp.json()
+        try:
+            chat_data = chat_resp.json()
+        except Exception as exc:
+            excerpt = _response_excerpt(chat_resp)
+            raise UpstreamTransientError(f"create chat returned invalid JSON: {excerpt}") from exc
         if chat_data.get("code") != 0:
-            raise ServerError(f"Failed to create chat: {chat_data.get('message')}")
+            message = str(chat_data.get("message") or "failed to create chat")
+            error = _stream_error_from_event({"message": message})
+            raise error
 
         chat_id = chat_data.get("data", {}).get("id")
         if not chat_id:
-            raise ServerError("Failed to get chat_id")
+            raise UpstreamTransientError("create chat response did not contain chat_id")
 
         # 2. 发送消息并接收 SSE 流
         msg_id = _random_str(16)
@@ -136,8 +221,8 @@ async def stream_deepseek_response(text: str, acc: AccountState, model: str) -> 
                 "role": "user"
             },
             "model": model,
-            "webSearch": False,
-            "reasoning": True
+            "webSearch": web_search,
+            "reasoning": reasoning,
         }
 
         msg_resp = await session.post(
@@ -146,18 +231,23 @@ async def stream_deepseek_response(text: str, acc: AccountState, model: str) -> 
             json=msg_payload,
             stream=True
         )
+        _raise_for_http_status(msg_resp, "chat stream")
 
-        if msg_resp.status_code in (401, 403):
-            raise PermissionError(f"cookie_expired:{acc.email}")
-
-        yielded_any = False
+        yielded_text = False
+        event_types: list[str] = []
+        raw_samples: list[str] = []
+        reasoning_size = 0
+        finish_reason = ""
 
         async for raw_line in msg_resp.aiter_lines():
             line = raw_line.decode("utf-8", errors="ignore") if isinstance(raw_line, bytes) else raw_line
-            if not line.startswith("data: "):
+            line = line.lstrip("\ufeff")
+            if not line.startswith("data:"):
+                if line.strip() and len(raw_samples) < 3:
+                    raw_samples.append(line.strip()[:300])
                 continue
 
-            payload = line[6:].strip()
+            payload = line[5:].strip()
             if not payload:
                 continue
 
@@ -166,13 +256,40 @@ async def stream_deepseek_response(text: str, acc: AccountState, model: str) -> 
 
             try:
                 data = json.loads(payload)
-                if data.get("type") == "text-delta":
-                    yielded_any = True
-                    yield data.get("delta", "")
-                elif data.get("type") == "finish":
-                    break
             except json.JSONDecodeError:
-                pass
+                if len(raw_samples) < 3:
+                    raw_samples.append(payload[:300])
+                continue
 
-        if not yielded_any:
-            raise EmptyResponseError(f"empty_response:{acc.email}")
+            event_type = str(data.get("type") or "unknown")
+            if len(event_types) < 30:
+                event_types.append(event_type)
+
+            if event_type == "text-delta":
+                delta = data.get("delta", "")
+                if delta:
+                    yielded_text = True
+                    yield delta
+            elif event_type == "reasoning-delta":
+                reasoning_size += len(data.get("delta", ""))
+            elif event_type == "error":
+                raise _stream_error_from_event(data)
+            elif event_type == "finish":
+                finish_reason = str(data.get("finishReason") or data.get("finish_reason") or "")
+                if finish_reason.lower() in {"content-filter", "content_filter"}:
+                    raise PromptRejectedError(f"upstream finish reason: {finish_reason}")
+                if finish_reason.lower() == "error":
+                    raise UpstreamTransientError("upstream stream finished with an error")
+                if yielded_text:
+                    break
+
+        if not yielded_text:
+            details = [
+                f"finish_reason={finish_reason or 'missing'}",
+                f"events={','.join(event_types) or 'none'}",
+            ]
+            if reasoning_size:
+                details.append(f"reasoning_only_chars={reasoning_size}")
+            if raw_samples:
+                details.append(f"raw={raw_samples!r}")
+            raise EmptyResponseError("empty upstream stream (" + "; ".join(details) + ")")
