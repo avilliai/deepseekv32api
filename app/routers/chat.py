@@ -20,7 +20,7 @@ from app.kimik3_client import (
     stream_deepseek_response,
 )
 from app.models import AccountState
-from app.routers.model_list import DEFAULT_MODEL
+from app.routers.model_list import DEFAULT_MODEL, normalize_model
 
 log = logging.getLogger("deepseek_proxy.chat")
 router = APIRouter()
@@ -93,6 +93,9 @@ async def _execute_with_retry(
     reasoning: bool,
     web_search: bool,
 ) -> tuple[AccountState, AsyncIterator[str]]:
+    # Keep the upstream payload constrained to the model advertised by this
+    # proxy even when this helper is called outside the HTTP route.
+    model = normalize_model(model)
     attempted_emails: set[str] = set()
     last_error: Exception | None = None
 
@@ -189,7 +192,7 @@ async def chat_completions(request: Request):
     body = await request.json()
     messages = body.get("messages", [])
     stream = body.get("stream", False)
-    model = body.get("model", DEFAULT_MODEL)
+    model = normalize_model(body.get("model", DEFAULT_MODEL))
     reasoning = _request_flag(body, "reasoning", False)
     web_search = _request_flag(body, "web_search", _request_flag(body, "webSearch", False))
 
